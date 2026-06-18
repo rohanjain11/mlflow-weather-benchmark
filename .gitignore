@@ -1,0 +1,8 @@
+artifacts/
+mlruns/
+mlflow.db
+mlartifacts/
+__pycache__/
+*.pyc
+.env
+*.csv
