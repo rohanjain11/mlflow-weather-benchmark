@@ -1,6 +1,18 @@
 # MLflow Weather Benchmark
 
-A production-style ML benchmarking pipeline for weather forecast bias correction. The project fetches real hourly weather data from the free [Open-Meteo API](https://open-meteo.com/) (Boulder, CO — no API key required), engineers temporal features, trains five regression models to predict temperature and humidity, logs every experiment to MLflow, and enforces an automated quality gate that rejects models failing to beat a pre-ML baseline.
+![CI](https://github.com/rohanjain11/mlflow-weather-benchmark/actions/workflows/ci.yml/badge.svg)
+
+Production-style ML benchmarking pipeline for **weather forecast bias correction**. Fetches real hourly weather from the free [Open-Meteo API](https://open-meteo.com/) (Boulder, CO — no API key), engineers temporal features, trains five regression models on temperature and humidity, logs every experiment to MLflow, and enforces an automated quality gate that rejects models failing to beat a pre-ML baseline.
+
+**Repo:** [github.com/rohanjain11/mlflow-weather-benchmark](https://github.com/rohanjain11/mlflow-weather-benchmark)
+
+## Highlights
+
+- 5 models × 2 targets = **10 MLflow experiment runs** with full param/metric/artifact logging
+- **Automated quality gate** — models must beat a mean-prediction baseline on test MAE
+- **GitHub Actions CI** — syntax check, live API smoke test, quality gate unit test, training smoke test
+- **EDA notebook** — distributions, diurnal patterns, correlation heatmap, feature importance
+- All models achieved **77–85% MAE improvement** over baseline on real weather data
 
 ## Architecture
 
@@ -20,19 +32,21 @@ A production-style ML benchmarking pipeline for weather forecast bias correction
 ```
 mlflow-weather-benchmark/
 ├── data/                        # Cached weather CSVs (gitignored)
-├── artifacts/                   # Local plots + results_summary.csv
-├── mlflow.db                    # MLflow experiment tracking (SQLite)
-├── mlartifacts/                 # Models and plots logged by MLflow
+├── artifacts/                   # Plots, results_summary.csv, EDA outputs (gitignored)
+├── mlflow.db                    # MLflow tracking store — SQLite (gitignored)
+├── mlartifacts/                 # MLflow model + plot artifacts (gitignored)
 ├── src/
 │   ├── data_loader.py           # API fetch, feature engineering, caching
 │   ├── models.py                # 5 model definitions + hyperparameter grids
 │   ├── quality_gate.py          # Baseline comparison gate
 │   ├── train.py                 # Main training + MLflow logging
 │   ├── evaluate.py              # Comparison and scatter plots
-│   └── mlflow_config.py         # Shared tracking URI config
+│   └── mlflow_config.py         # Shared MLflow tracking URI
+├── notebooks/
+│   └── weather_eda.ipynb        # EDA notebook
 ├── scripts/
 │   └── mlflow_ui.sh             # Start MLflow UI (auto-picks free port)
-├── .github/workflows/ci.yml     # GitHub Actions quality gate
+├── .github/workflows/ci.yml     # GitHub Actions CI
 ├── requirements.txt
 └── README.md
 ```
@@ -40,120 +54,136 @@ mlflow-weather-benchmark/
 ## Quick Start
 
 ```bash
-# 1. Install dependencies
+git clone https://github.com/rohanjain11/mlflow-weather-benchmark.git
+cd mlflow-weather-benchmark
+
+# Install dependencies (use conda base or a venv — not system Python)
 pip install -r requirements.txt
 
-# 2. Fetch data and verify pipeline (writes data/*.csv)
+# Fetch data and verify pipeline (writes data/*.csv)
 python src/data_loader.py
 
-# 3. Train all 5 models × 2 targets, log to MLflow
+# Train all 5 models × 2 targets, log to MLflow
 python src/train.py
 
-# 4. Generate comparison plots in artifacts/
+# Generate model comparison plots
 python src/evaluate.py
 
-# 5. Browse experiments (prints URL — port may vary)
+# Browse experiments in browser (prints URL — port may vary)
 bash scripts/mlflow_ui.sh
 ```
 
 Open the URL printed by the script (e.g. `http://127.0.0.1:5001`). Port 5001 is tried first; if busy, a free port is chosen automatically.
 
+## EDA Notebook
+
+`notebooks/weather_eda.ipynb` covers:
+
+- Summary statistics
+- Variable distributions (temperature, humidity, wind, precipitation)
+- Diurnal temperature pattern by hour of day
+- Feature correlation heatmap
+- Random Forest feature importance for both targets
+
+### Setup
+
+```bash
+pip install -r requirements.txt
+python src/data_loader.py
+
+# Register Jupyter kernel (one time)
+python -m ipykernel install --user --name mlflow-weather --display-name "Python (mlflow-weather)"
+
+# Launch
+jupyter notebook notebooks/weather_eda.ipynb
+```
+
+**In Cursor / VS Code:** select kernel **`Python (mlflow-weather)`** or your **conda `base`** env — the same Python where you installed requirements. Do **not** use system `/usr/bin/python3`.
+
+EDA plots are saved to `artifacts/`:
+
+- `eda_distributions.png`
+- `eda_diurnal_temperature.png`
+- `eda_correlation_heatmap.png`
+- `eda_feature_importance_temperature_2m.png`
+- `eda_feature_importance_relative_humidity_2m.png`
+
 ## How It Works
 
-### 1. Data (`src/data_loader.py`)
+### Data (`src/data_loader.py`)
 
-Fetches 90 days of hourly weather for Boulder, Colorado:
+Fetches 90 days of hourly Boulder weather: `temperature_2m`, `relative_humidity_2m`, `wind_speed_10m`, `precipitation`.
 
-- `temperature_2m`, `relative_humidity_2m`, `wind_speed_10m`, `precipitation`
-
-Engineers eight features: hour of day, wind, precipitation, temperature/humidity lags, and 6-hour rolling means. Rows with NaN (from lags) are dropped (~960 usable rows from ~2,184 raw hours).
-
-Data is cached locally:
+Eight engineered features: hour of day, wind, precipitation, 1h/3h temperature lags, 1h humidity lag, 6h rolling means. ~960 usable rows after dropping NaN from lags (~2,184 raw hours).
 
 | File | Description |
 |------|-------------|
 | `data/raw_weather.csv` | Raw API response |
-| `data/engineered_weather.csv` | Features + targets, ready for training |
+| `data/engineered_weather.csv` | Features + targets |
 
 `train.py` loads from cache by default. Use `--refresh-data` to re-fetch from the API.
 
-### 2. Models (`src/models.py`)
+### Models (`src/models.py`)
 
-Five regressors, each tuned with `RandomizedSearchCV` (`n_iter=10`, `cv=3`, `random_state=42`):
-
-| Model | Hyperparameters searched |
-|-------|--------------------------|
+| Model | Hyperparameters (RandomizedSearchCV) |
+|-------|--------------------------------------|
 | Random Forest | `n_estimators`, `max_depth`, `min_samples_split` |
 | Gradient Boosting | `n_estimators`, `learning_rate`, `max_depth` |
 | XGBoost | `n_estimators`, `max_depth`, `learning_rate`, `subsample` |
 | MLP | `hidden_layer_sizes`, `alpha` |
 | SVR | `C`, `epsilon` (RBF kernel) |
 
-### 3. Training (`src/train.py`)
+Search: `n_iter=10`, `cv=3`, `random_state=42`, scoring=`neg_mean_absolute_error`.
 
-For each model and target (10 runs total):
+### Training (`src/train.py`)
 
-1. Compute **baseline MAE** — predict training-set mean for every test sample
-2. Fit model with hyperparameter search
-3. Evaluate test MAE and MSE
-4. Run quality gate (pass only if `test_mae < baseline_mae`)
-5. Log params, metrics, tags, plots, and saved model to MLflow
-6. Print ranked summary table and save `artifacts/results_summary.csv`
+Per model and target (10 runs):
 
-### 4. Quality Gate (`src/quality_gate.py`)
+1. Compute baseline MAE (predict training-set mean on test set)
+2. Hyperparameter search + fit
+3. Evaluate test MAE / MSE
+4. Quality gate: pass only if `test_mae < baseline_mae`
+5. Log params, metrics, tags, plots, model to MLflow
+6. Save ranked summary to `artifacts/results_summary.csv`
 
-A model **passes** only when its test MAE beats the mean-prediction baseline:
+### Quality Gate (`src/quality_gate.py`)
 
 ```
 test_mae < baseline_mae
 improvement_pct = (baseline_mae - test_mae) / baseline_mae × 100
 ```
 
-Failed models are tagged `REJECTED` in MLflow with a rejection reason.
-
-### 5. Evaluation (`src/evaluate.py`)
-
-Generates from `artifacts/results_summary.csv`:
-
-- Horizontal bar charts comparing all models vs baseline per target
-- Predicted vs actual scatter plots with 1:1 reference line
+Failed models are tagged `REJECTED` in MLflow.
 
 ## CLI Options
 
 ```bash
-# Re-fetch weather from API instead of using cached CSVs
-python src/train.py --refresh-data
-
-# Fast CI-style smoke test (Random Forest, temperature only, n_iter=2)
-python src/train.py --smoke-test
-
-# Force a specific MLflow UI port
+python src/train.py --refresh-data   # Re-fetch from Open-Meteo API
+python src/train.py --smoke-test     # Fast test: RF on temperature, n_iter=2
 MLFLOW_PORT=5002 bash scripts/mlflow_ui.sh
 ```
 
-## What MLflow Tracks
+## MLflow Tracking
 
-Experiment: **`weather-bias-correction`**
+**Experiment:** `weather-bias-correction`
 
 | Category | Logged per run |
 |----------|----------------|
-| **Params** | `model_name`, `target_variable`, best hyperparameters |
-| **Metrics** | `train_mae`, `test_mae`, `train_mse`, `test_mse`, `baseline_mae` |
-| **Tags** | `quality_gate_status`, `quality_gate_improvement_pct`, rejection reason |
-| **Artifacts** | Saved model, feature importance (tree models), pred vs actual plot |
+| Params | `model_name`, `target_variable`, best hyperparameters |
+| Metrics | `train_mae`, `test_mae`, `train_mse`, `test_mse`, `baseline_mae` |
+| Tags | `quality_gate_status`, `quality_gate_improvement_pct` |
+| Artifacts | Model, feature importance (trees), pred vs actual plot |
 
-A final `summary` run logs `artifacts/results_summary.csv`.
-
-Tracking store: `mlflow.db` (SQLite). Artifacts: `mlartifacts/`.
+Tracking: `mlflow.db` (SQLite). Artifacts: `mlartifacts/`.
 
 ## Results
 
-From a full run on Boulder hourly data (baseline temperature MAE = 5.71°C, humidity MAE = 18.63%):
+Boulder hourly data — baseline temperature MAE = **5.71°C**, humidity MAE = **18.63%**.
 
 ### Temperature (`temperature_2m`)
 
-| Model | Test MAE | Baseline MAE | Improvement | Status |
-|-------|----------|--------------|-------------|--------|
+| Model | Test MAE | Baseline | Improvement | Status |
+|-------|----------|----------|-------------|--------|
 | MLP | 0.87 | 5.71 | 84.8% | PASSED |
 | SVR | 0.88 | 5.71 | 84.7% | PASSED |
 | XGBoost | 0.91 | 5.71 | 84.0% | PASSED |
@@ -162,28 +192,40 @@ From a full run on Boulder hourly data (baseline temperature MAE = 5.71°C, humi
 
 ### Humidity (`relative_humidity_2m`)
 
-| Model | Test MAE | Baseline MAE | Improvement | Status |
-|-------|----------|--------------|-------------|--------|
+| Model | Test MAE | Baseline | Improvement | Status |
+|-------|----------|----------|-------------|--------|
 | SVR | 3.76 | 18.63 | 79.8% | PASSED |
 | MLP | 3.90 | 18.63 | 79.1% | PASSED |
 | Random Forest | 4.13 | 18.63 | 77.8% | PASSED |
 | XGBoost | 4.14 | 18.63 | 77.8% | PASSED |
 | Gradient Boosting | 4.19 | 18.63 | 77.5% | PASSED |
 
-All 10 models passed the quality gate.
+**10/10 models passed** the quality gate.
 
 ## CI
 
-![CI](https://github.com/YOUR_USERNAME/mlflow-weather-benchmark/actions/workflows/ci.yml/badge.svg)
+GitHub Actions on every push/PR to `main`:
 
-GitHub Actions runs on every push and pull request to `main`:
-
-1. Python syntax check (`py_compile`)
-2. Data loader smoke test (live API fetch)
+1. `python -m py_compile src/*.py`
+2. `python src/data_loader.py` (live API)
 3. Quality gate unit test
-4. Training smoke test (`python src/train.py --smoke-test`)
+4. `python src/train.py --smoke-test`
 
 ## Requirements
 
 - Python 3.10+
-- See `requirements.txt` for pinned dependencies: `mlflow`, `scikit-learn`, `xgboost`, `pandas`, `numpy`, `matplotlib`, `requests`
+- `mlflow`, `scikit-learn`, `xgboost`, `pandas`, `numpy`, `matplotlib`, `requests`, `jupyter`, `seaborn`, `pytest`
+
+Install: `pip install -r requirements.txt`
+
+## Local Files (gitignored)
+
+These are generated at runtime and not committed:
+
+| Path | Created by |
+|------|------------|
+| `data/*.csv` | `data_loader.py` |
+| `artifacts/` | `train.py`, `evaluate.py`, EDA notebook |
+| `mlflow.db` | `train.py` |
+| `mlartifacts/` | `train.py` |
+| `mlruns/` | legacy MLflow runs (if any) |
